@@ -1,0 +1,36 @@
+# Model weights and checkpoints
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Local datasets, personal samples, and generated outputs
+samples/
+dataset/
+models/
+generated_words/
+personalized_words/
+base_words/
+audit/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+.deps/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

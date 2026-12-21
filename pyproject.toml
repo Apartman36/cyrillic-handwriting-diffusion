@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cyrillic-handwriting-diffusion"
+version = "0.1.0"
+description = "Local Cyrillic cursive handwriting diffusion pipeline: line slicing, VLM OCR, DP word segmentation, personalization, DDIM/ancestral sampling, and ruled-notebook compositing."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "Pillow>=10",
+    "opencv-python-headless>=4.9",
+    "pyphen>=0.15",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.2",
+]
+dev = [
+    "pytest>=8",
+    "ruff>=0.9",
+]
+
+[project.scripts]
+chw-slice-lines = "cyrillic_handwriting.slice_lines:main"
+chw-transcribe = "cyrillic_handwriting.transcribe_lines:main"
+chw-prepare = "cyrillic_handwriting.prepare_dataset:main"
+chw-personalize = "cyrillic_handwriting.personalize:main"
+chw-generate = "cyrillic_handwriting.generate_words:main"
+chw-render = "cyrillic_handwriting.render_page:main"
+chw-compare = "cyrillic_handwriting.compare_checkpoints:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cyrillic_handwriting = ["charset.json"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
