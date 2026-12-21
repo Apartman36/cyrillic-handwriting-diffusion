@@ -1,5 +1,7 @@
 # Cyrillic Handwriting Diffusion
 
+[![CI](https://github.com/Apartman36/cyrillic-handwriting-diffusion/actions/workflows/ci.yml/badge.svg)](https://github.com/Apartman36/cyrillic-handwriting-diffusion/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Apartman36/cyrillic-handwriting-diffusion)](https://github.com/Apartman36/cyrillic-handwriting-diffusion/releases/latest) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 An end-to-end, local pipeline for generating Russian cursive handwriting with a word-level
 diffusion model and compositing full pages onto ruled notebook paper.
 
