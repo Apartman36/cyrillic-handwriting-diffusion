@@ -43,7 +43,10 @@ def test_extract_ink_mask_detects_blue_and_rejects_red() -> None:
     assert mask[84:97, 80:340].sum() > 200
 
 
-def test_estimate_skew_angle_recovers_rotation() -> None:
+def test_estimate_skew_angle_recovers_rotation_and_handles_blank_mask() -> None:
+    blank = np.zeros((200, 200), dtype=np.bool_)
+    assert estimate_skew_angle(blank) == 0.0
+
     page = _synthetic_notebook_page(skew_deg=5.0)
     _, mask = extract_ink_mask(page)
     angle = estimate_skew_angle(mask)
@@ -63,3 +66,19 @@ def test_find_lines_and_process_directory(tmp_path: Path) -> None:
     for row in rows:
         assert (out / str(row["raw_rel"])).is_file()
         assert (out / str(row["ink_rel"])).is_file()
+
+
+def test_process_directory_respects_exif_orientation(tmp_path: Path) -> None:
+    samples = tmp_path / "samples"
+    out = tmp_path / "dataset"
+    samples.mkdir()
+
+    # Store image rotated 90 deg CCW with EXIF Orientation=6 (rotate 90 CW on display)
+    page = _synthetic_notebook_page()
+    rotated = page.transpose(Image.Transpose.ROTATE_90)
+    exif = Image.Exif()
+    exif[274] = 6
+    rotated.save(samples / "page_exif.jpg", quality=95, exif=exif)
+
+    rows = process_directory(samples, out, save_preview=False)
+    assert len(rows) == 4

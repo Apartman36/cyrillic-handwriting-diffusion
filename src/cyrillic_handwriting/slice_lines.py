@@ -8,15 +8,16 @@ import csv
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
 
 def extract_ink_mask(img: Image.Image) -> tuple[np.ndarray, np.ndarray]:
     """Return (ink_strength_0_255, binary_mask) focusing on blue ballpoint ink."""
-    arr = np.asarray(img.convert("RGB"), dtype=np.float32)
-    bg = np.asarray(img.convert("RGB").filter(ImageFilter.BoxBlur(radius=18)), dtype=np.float32)
+    rgb = img.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.float32)
+    bg = np.asarray(rgb.filter(ImageFilter.BoxBlur(radius=18)), dtype=np.float32)
     diff = np.clip(bg - arr, 0, 255)
 
     darkness = 0.45 * diff[:, :, 0] + 0.40 * diff[:, :, 1] + 0.15 * diff[:, :, 2]
@@ -31,6 +32,8 @@ def extract_ink_mask(img: Image.Image) -> tuple[np.ndarray, np.ndarray]:
 
 def estimate_skew_angle(mask: np.ndarray) -> float:
     """Find rotation angle (-18..+18 deg) that maximizes horizontal projection variance."""
+    if not mask.any():
+        return 0.0
     h, w = mask.shape
     small = Image.fromarray((mask.astype(np.uint8) * 255), mode="L").resize(
         (max(1, w // 3), max(1, h // 3)), Image.Resampling.BILINEAR
@@ -40,7 +43,7 @@ def estimate_skew_angle(mask: np.ndarray) -> float:
     y0, y1 = int(sh * 0.08), max(int(sh * 0.82), int(sh * 0.08) + 1)
 
     best_angle = 0.0
-    best_score = -1.0
+    best_score = 0.0
     for angle in np.arange(-18.0, 18.5, 1.0):
         rot = small.rotate(float(angle), resample=Image.Resampling.BILINEAR, fillcolor=0)
         crop = np.asarray(rot, dtype=np.float32)[y0:y1, x0:x1]
@@ -48,6 +51,9 @@ def estimate_skew_angle(mask: np.ndarray) -> float:
         if score > best_score:
             best_score = score
             best_angle = float(angle)
+
+    if best_score <= 0.0:
+        return 0.0
 
     center = best_angle
     for angle in np.arange(center - 1.0, center + 1.05, 0.25):
@@ -121,12 +127,13 @@ def process_directory(
     rows: list[dict[str, object]] = []
 
     for p_idx, photo_path in enumerate(photos, start=1):
-        orig = Image.open(photo_path).convert("RGB")
+        with Image.open(photo_path) as opened:
+            orig = ImageOps.exif_transpose(opened).convert("RGB")
         _, init_mask = extract_ink_mask(orig)
         angle = estimate_skew_angle(init_mask)
 
         img = orig.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=(230, 230, 230))
-        w, h = img.size
+        w, _ = img.size
         ink_u8, mask = extract_ink_mask(img)
         spans = find_lines(mask)
 
@@ -139,13 +146,17 @@ def process_directory(
             dbg.save(out_dir / "preview_page01_cuts.jpg", quality=90)
 
         page_id = f"p{p_idx:02d}"
+        margin_left = int(w * 0.06)
+        margin_right = int(w * 0.96)
         for l_idx, (ya, yb) in enumerate(spans, start=1):
-            line_mask = mask[ya:yb, int(w * 0.06):int(w * 0.96)]
+            line_mask = mask[ya:yb, margin_left:margin_right]
             cols = np.where(line_mask.sum(axis=0) > 0)[0]
             if len(cols) < 20:
                 continue
-            xa = int(w * 0.06) + max(0, int(cols[0]) - 10)
-            xb = int(w * 0.06) + min(line_mask.shape[1] - 1, int(cols[-1]) + 10)
+            xa = margin_left + max(0, int(cols[0]) - 10)
+            xb = margin_left + min(line_mask.shape[1], int(cols[-1]) + 11)
+            if xb <= xa:
+                continue
 
             raw_crop = img.crop((xa, ya, xb, yb))
             ink_crop_arr = 255 - ink_u8[ya:yb, xa:xb]
@@ -185,10 +196,16 @@ def process_directory(
             "text",
         ]
     )
-    with manifest_path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    pending = manifest_path.with_name(manifest_path.name + ".tmp")
+    try:
+        with pending.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+        pending.replace(manifest_path)
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
 
     print(f"\nDone! Total photos: {len(photos)}, total lines: {len(rows)}")
     return rows

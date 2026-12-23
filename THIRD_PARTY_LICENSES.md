@@ -44,6 +44,6 @@ SOFTWARE.
 with Reserved Font Name "Marck Script").
 
 **Important:** The font file `assets/fonts/MarckScript-Regular.ttf` remains licensed strictly
-under the **SIL Open Font License 1.1** — it is **not** sublicensed under the MIT License.
+under the **SIL Open Font License 1.1**; it is **not** sublicensed under the MIT License.
 The complete license text is included alongside the font in
 `assets/fonts/MarckScript-OFL.txt`.
