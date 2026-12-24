@@ -15,6 +15,7 @@ UPSTREAM_URL = (
     f"{UPSTREAM_COMMIT}/checkpoints/v9pre_fp16.pt"
 )
 EXPECTED_SHA256 = "b0ff47b0d0b0d2aff75e9c9a2c85fd7a8205f18cec6ee74f85462318afa4d487"
+MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 
 
 def sha256_file(path: Path) -> str:
@@ -25,7 +26,16 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download_weights(out_path: Path, force: bool = False) -> Path:
+def download_weights(
+    out_path: Path,
+    force: bool = False,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
+) -> Path:
+    if out_path.is_dir():
+        raise IsADirectoryError(f"Output path is a directory: {out_path}")
+    if not UPSTREAM_URL.startswith("https://"):
+        raise ValueError(f"Refusing non-HTTPS upstream URL: {UPSTREAM_URL}")
+
     if out_path.exists() and not force:
         actual = sha256_file(out_path)
         if actual == EXPECTED_SHA256:
@@ -34,20 +44,34 @@ def download_weights(out_path: Path, force: bool = False) -> Path:
         print(f"Existing file checksum mismatch ({actual}); re-downloading...", file=sys.stderr)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
     print(f"Downloading {UPSTREAM_URL} -> {out_path}")
-    with urllib.request.urlopen(UPSTREAM_URL, timeout=120) as response, tmp_path.open("wb") as dst:
-        while chunk := response.read(1 << 20):
-            dst.write(chunk)
 
-    actual = sha256_file(tmp_path)
-    if actual != EXPECTED_SHA256:
+    try:
+        written = 0
+        with (
+            urllib.request.urlopen(UPSTREAM_URL, timeout=120) as response,
+            tmp_path.open("wb") as dst,
+        ):
+            while chunk := response.read(1 << 20):
+                written += len(chunk)
+                if written > max_bytes:
+                    raise RuntimeError(
+                        f"Download exceeded size limit ({max_bytes} bytes) for {out_path.name}"
+                    )
+                dst.write(chunk)
+
+        actual = sha256_file(tmp_path)
+        if actual != EXPECTED_SHA256:
+            raise RuntimeError(
+                f"SHA-256 mismatch for {out_path.name}: expected {EXPECTED_SHA256}, got {actual}"
+            )
+
+        tmp_path.replace(out_path)
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"SHA-256 mismatch for {out_path.name}: expected {EXPECTED_SHA256}, got {actual}"
-        )
+        raise
 
-    tmp_path.replace(out_path)
     print(f"Verified SHA-256: {actual}")
     return out_path
 

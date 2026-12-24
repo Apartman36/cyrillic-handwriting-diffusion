@@ -11,11 +11,12 @@ import json
 import os
 import re
 import urllib.request
-from itertools import groupby
 from pathlib import Path
 from typing import Sequence
 
 from PIL import Image, ImageDraw, ImageOps
+
+from ._utils import atomic_write_text, safe_resolve_under, validate_http_url
 
 OCR_PROMPT = (
     "Точная транскрипция рукописи. На изображении отдельные горизонтальные вырезки "
@@ -26,13 +27,26 @@ OCR_PROMPT = (
     "Не исправляй и не пересказывай. Один ответ на каждый номер, без комментариев."
 )
 
+_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?(\d{1,3})(?:\*\*)?\s*[:：.)-]\s*(.+?)\s*$",
+    re.MULTILINE,
+)
+
+
+def _normalize_line_idx(value: str) -> str:
+    stripped = str(value).strip()
+    return str(int(stripped)) if stripped.isdigit() else stripped
+
 
 def build_contact_sheet(rows: Sequence[dict[str, str]], dataset_dir: Path) -> str:
     """Stack numbered line crops into a single PNG contact sheet encoded as base64."""
+    if not rows:
+        raise ValueError("rows must not be empty")
     crops: list[tuple[str, Image.Image]] = []
     for row in rows:
-        image = Image.open(dataset_dir / row["raw_rel"]).convert("L")
-        image = ImageOps.autocontrast(image, cutoff=1)
+        raw_path = safe_resolve_under(dataset_dir, row["raw_rel"])
+        with Image.open(raw_path) as opened:
+            image = ImageOps.autocontrast(opened.convert("L"), cutoff=1)
         crops.append((str(row["line_idx"]), image))
 
     width = max(im.width for _, im in crops) + 60
@@ -53,13 +67,39 @@ def build_contact_sheet(rows: Sequence[dict[str, str]], dataset_dir: Path) -> st
 def parse_ocr_response(output: str, rows: Sequence[dict[str, str]]) -> dict[str, str]:
     """Extract unambiguous 'line_idx: text' mappings from VLM output."""
     labels: dict[str, list[str]] = {}
-    for match in re.finditer(r"^\s*(\d{1,3})\s*[:：.)-]\s*(.+?)\s*$", output, re.MULTILINE):
+    for match in _LINE_RE.finditer(output):
         labels.setdefault(str(int(match[1])), []).append(match[2])
-    return {
-        str(row["line_idx"]): labels[str(row["line_idx"])][0]
-        for row in rows
-        if len(labels.get(str(row["line_idx"]), ())) == 1
-    }
+    parsed: dict[str, str] = {}
+    for row in rows:
+        raw_key = str(row["line_idx"])
+        norm_key = _normalize_line_idx(raw_key)
+        matches = labels.get(norm_key, ())
+        if len(matches) == 1:
+            parsed[raw_key] = matches[0]
+    return parsed
+
+
+def _extract_message_text(payload: object) -> str:
+    if not isinstance(payload, dict):
+        raise ValueError("VLM response must be a JSON object")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("VLM response contains no choices")
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    if not isinstance(message, dict):
+        raise ValueError("VLM choice is missing 'message'")
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            item.get("text", "")
+            for item in content
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        if parts:
+            return "\n".join(parts)
+    raise ValueError("VLM response message content is empty or unsupported")
 
 
 def recognize(
@@ -70,6 +110,9 @@ def recognize(
     api_key: str | None = None,
     timeout: int = 180,
 ) -> dict[str, str]:
+    base_url = validate_http_url(endpoint)
+    if timeout <= 0:
+        raise ValueError(f"timeout must be positive, got {timeout}")
     body = {
         "model": model,
         "temperature": 0,
@@ -96,13 +139,14 @@ def recognize(
         headers["Authorization"] = f"Bearer {token}"
 
     request = urllib.request.Request(
-        endpoint.rstrip("/") + "/chat/completions",
+        base_url.rstrip("/") + "/chat/completions",
         data=json.dumps(body).encode("utf-8"),
         headers=headers,
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(request, timeout=timeout) as response:
-        output = json.load(response)["choices"][0]["message"]["content"]
+        payload = json.load(response)
+    output = _extract_message_text(payload)
     return parse_ocr_response(output, rows)
 
 
@@ -128,9 +172,16 @@ def main() -> None:
     )
     parser.add_argument("--page", action="append", help="Restrict OCR to specific page ID(s)")
     parser.add_argument("--batch", type=int, default=10, help="Lines per contact sheet request")
+    parser.add_argument("--timeout", type=int, default=180, help="HTTP request timeout in seconds")
     args = parser.parse_args()
     if args.batch < 1:
         parser.error("--batch must be positive")
+    if args.timeout < 1:
+        parser.error("--timeout must be positive")
+    try:
+        endpoint = validate_http_url(args.endpoint)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not args.manifest.is_file():
         parser.error(f"manifest not found: {args.manifest}")
 
@@ -141,22 +192,29 @@ def main() -> None:
     with args.manifest.open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
 
-    for page, page_iter in groupby(rows, key=lambda row: row["page"]):
+    pages: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        pages.setdefault(row["page"], []).append(row)
+
+    for page, page_rows in pages.items():
         if args.page and page not in args.page:
             continue
-        page_rows = list(page_iter)
         for offset in range(0, len(page_rows), args.batch):
             batch = page_rows[offset : offset + args.batch]
-            result_path = (
-                cache_dir / f"{page}_{batch[0]['line_idx']}_{batch[-1]['line_idx']}.json"
-            )
+            cache_name = f"{page}_{batch[0]['line_idx']}_{batch[-1]['line_idx']}.json"
+            result_path = safe_resolve_under(cache_dir, cache_name)
             if not result_path.exists():
-                labels = recognize(args.endpoint, args.model, batch, dataset_dir)
-                pending = result_path.with_suffix(".tmp")
-                pending.write_text(
-                    json.dumps(labels, ensure_ascii=False, indent=2), encoding="utf-8"
+                labels = recognize(
+                    endpoint,
+                    args.model,
+                    batch,
+                    dataset_dir,
+                    timeout=args.timeout,
                 )
-                pending.replace(result_path)
+                atomic_write_text(
+                    result_path,
+                    json.dumps(labels, ensure_ascii=False, indent=2),
+                )
                 print(page, offset, len(labels), "/", len(batch), flush=True)
 
 

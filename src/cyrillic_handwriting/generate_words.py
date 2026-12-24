@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from pathlib import Path
 from typing import Sequence
@@ -13,11 +14,13 @@ import numpy as np
 import torch
 from PIL import Image, ImageFont
 
+from ._utils import atomic_write_text
 from .model import (
     PPC,
     T,
     UNet,
     W,
+    autocast_context,
     encode_text,
     get_device,
     load_checkpoint,
@@ -40,6 +43,13 @@ def generate_masks(
     font: ImageFont.ImageFont | None = None,
 ) -> list[Image.Image]:
     """Generate ink-opacity masks (0=paper, 255=ink) for each word in `texts`."""
+    if not texts:
+        return []
+    if not ancestral and not 1 <= steps <= T:
+        raise ValueError(f"steps must be in 1..{T}, got {steps}")
+    if not math.isfinite(guidance) or guidance < 0:
+        raise ValueError(f"guidance must be finite and nonnegative, got {guidance}")
+
     target_device = device if isinstance(device, torch.device) else get_device(device)
     schedule = make_cosine_schedule(T, device=target_device)
     active_font = font or load_system_font(size=40)
@@ -59,13 +69,12 @@ def generate_masks(
 
     actual_steps = T if ancestral else steps
     step_schedule = torch.linspace(T - 1, 0, actual_steps).long().tolist()
-    use_autocast = target_device.type == "cuda"
 
     for step, next_step in zip(step_schedule, step_schedule[1:] + [-1]):
         time_tensor = torch.full(
             (2 * len(texts),), step, device=target_device, dtype=torch.long
         )
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
+        with autocast_context(target_device, allow_fp16=True):
             plain, conditioned = (
                 model(torch.cat((sample, sample)), conditions, ids_cat, time_tensor)
                 .float()
@@ -102,7 +111,7 @@ def main() -> None:
     parser.add_argument("text", type=Path, help="Input UTF-8 text file to extract Cyrillic words")
     parser.add_argument("--out", type=Path, default=Path("generated_words"))
     parser.add_argument("--checkpoint", type=Path, default=Path("models/v9pre_fp16.pt"))
-    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
     parser.add_argument("--seed", type=int, default=37)
     parser.add_argument(
         "--steps", type=int, default=32, help="Step count for deterministic DDIM sampling"
@@ -120,6 +129,12 @@ def main() -> None:
     steps = T if args.ancestral else args.steps
     if not 2 <= steps <= T or args.batch < 1:
         parser.error("use 2 to 1000 diffusion steps and at least one sample per batch")
+    if not math.isfinite(args.guidance) or args.guidance < 0:
+        parser.error("--guidance must be finite and nonnegative")
+    if not args.text.is_file():
+        parser.error(f"input text file not found: {args.text}")
+    if args.extra and not args.extra.is_file():
+        parser.error(f"extra text file not found: {args.extra}")
 
     device = get_device(args.device)
     if device.type == "cuda":
@@ -159,8 +174,9 @@ def main() -> None:
             entries[word] = name
         print(f"{len(entries)}/{len(words)}", flush=True)
 
-    (args.out / "index.json").write_text(
-        json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8"
+    atomic_write_text(
+        args.out / "index.json",
+        json.dumps(entries, ensure_ascii=False, indent=2),
     )
 
 

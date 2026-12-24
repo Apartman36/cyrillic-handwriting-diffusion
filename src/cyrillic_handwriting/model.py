@@ -28,10 +28,9 @@
 
 from __future__ import annotations
 
-import glob
+import contextlib
 import json
 import math
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -42,7 +41,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFont
 
-from . import DEFAULT_CHARSET_PATH, DEFAULT_SCRIPT_FONT_PATH
+from . import DEFAULT_CHARSET_PATH
+from ._utils import find_system_font
 
 H = 64
 W = 288
@@ -54,7 +54,10 @@ PPC = 19
 
 def load_charset(path: Path | None = None) -> list[str]:
     charset_path = path or DEFAULT_CHARSET_PATH
-    return json.loads(Path(charset_path).read_text(encoding="utf-8"))
+    chars = json.loads(Path(charset_path).read_text(encoding="utf-8"))
+    if not isinstance(chars, list) or not all(isinstance(c, str) for c in chars):
+        raise ValueError(f"Charset file must contain a JSON list of strings: {charset_path}")
+    return chars
 
 
 def build_vocab(chars: Iterable[str]) -> tuple[dict[str, int], int]:
@@ -88,35 +91,23 @@ def get_device(preferred: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
+def autocast_context(
+    device: torch.device,
+    allow_fp16: bool = True,
+) -> contextlib.AbstractContextManager[object]:
+    """Return a CUDA autocast context when supported, or a silent nullcontext otherwise."""
+    if device.type != "cuda":
+        return contextlib.nullcontext()
+    if torch.cuda.is_bf16_supported():
+        return torch.autocast("cuda", dtype=torch.bfloat16)
+    if allow_fp16:
+        return torch.autocast("cuda", dtype=torch.float16)
+    return contextlib.nullcontext()
+
+
 def load_system_font(size: int = 40, font_path: str | Path | None = None) -> ImageFont.ImageFont:
     """Load a Cyrillic-capable font across Linux, macOS, and Windows without failing on import."""
-    candidates: list[str] = []
-    if font_path:
-        candidates.append(str(font_path))
-    env_font = os.environ.get("HW_FONT")
-    if env_font:
-        candidates.append(env_font)
-    windir = os.environ.get("WINDIR")
-    if windir:
-        candidates.append(str(Path(windir) / "Fonts" / "arial.ttf"))
-        candidates.append(str(Path(windir) / "Fonts" / "segoeui.ttf"))
-    candidates.extend([
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        str(DEFAULT_SCRIPT_FONT_PATH),
-    ])
-    candidates.extend(glob.glob("/usr/share/fonts/**/DejaVuSans.ttf", recursive=True))
-    candidates.extend(glob.glob("/usr/share/fonts/**/LiberationSans-Regular.ttf", recursive=True))
-
-    for candidate in candidates:
-        if not candidate or not os.path.isfile(candidate):
-            continue
-        try:
-            return ImageFont.truetype(candidate, size)
-        except OSError:
-            continue
-    return ImageFont.load_default()
+    return find_system_font(size=size, preferred_paths=(font_path,) if font_path else ())
 
 
 def trim_ink(image: Image.Image, threshold: int = 200, pad: int = 1) -> Image.Image:
@@ -141,7 +132,12 @@ def render_content(
 ) -> Image.Image:
     width = max(12, min(W, int(width)))
     active_font = font or load_system_font(size=40)
-    tmp = Image.new("L", (W * 2, H * 2), 255)
+    try:
+        measured_w = int(math.ceil(active_font.getlength(text))) + 32
+    except (AttributeError, TypeError):
+        measured_w = W * 2
+    scratch_w = max(W * 2, measured_w)
+    tmp = Image.new("L", (scratch_w, H * 2), 255)
     ImageDraw.Draw(tmp).text((6, 6), text, fill=0, font=active_font)
     trimmed = trim_ink(tmp).resize((width, H - 8))
     canvas_img = Image.new("L", (W, H), 255)
@@ -151,8 +147,10 @@ def render_content(
 
 def place_on_canvas(image: Image.Image) -> tuple[Image.Image, int]:
     trimmed = trim_ink(image)
-    if trimmed.width > W:
-        trimmed = trimmed.resize((W, trimmed.height))
+    if trimmed.width > W or trimmed.height > H:
+        new_w = min(W, trimmed.width)
+        new_h = min(H, trimmed.height)
+        trimmed = trimmed.resize((new_w, new_h), Image.Resampling.BICUBIC)
     canvas_img = Image.new("L", (W, H), 255)
     top = max(0, (H - trimmed.height) // 2)
     canvas_img.paste(trimmed, (0, top))
@@ -195,6 +193,8 @@ class XA(nn.Module):
 
     def __init__(self, channels: int, dim: int, ds: int, heads: int = 6) -> None:
         super().__init__()
+        if dim % heads != 0:
+            raise ValueError(f"dim ({dim}) must be divisible by heads ({heads})")
         self.n = nn.GroupNorm(8, channels)
         self.q = nn.Linear(channels, dim)
         self.k = nn.Linear(dim, dim)
@@ -226,7 +226,7 @@ class XA(nn.Module):
         scores = (qh @ kh.transpose(-1, -2)) / math.sqrt(self.dh)
         expected = cols * self.ds / PPC
         kidx = torch.arange(ctx.size(1), device=device).float()
-        monotonic = (-F.softplus(self.bias_scale) * (expected[:, None] - kidx[None]) ** 2)
+        monotonic = -F.softplus(self.bias_scale) * (expected[:, None] - kidx[None]) ** 2
         scores = scores + monotonic[None, None]
         lens_clamped = lens.clamp(min=1)
         pad = torch.arange(ctx.size(1), device=device)[None, :] >= lens_clamped[:, None]
@@ -270,8 +270,11 @@ class UNet(nn.Module):
         ids: torch.Tensor,
         t: torch.Tensor,
     ) -> torch.Tensor:
+        seq_len = ids.size(1)
+        if seq_len > L:
+            raise ValueError(f"Sequence length {seq_len} exceeds maximum {L}")
         te = self.tm(temb(t, self.td))
-        ctx = self.enc(self.emb(ids) + self.pos[None])
+        ctx = self.enc(self.emb(ids) + self.pos[:seq_len][None])
         lens = (ids != 0).sum(dim=1)
         x_in = torch.cat([x, co], dim=1)
         e0 = self.inp(x_in)
@@ -299,6 +302,8 @@ def make_cosine_schedule(
     timesteps: int = T,
     device: torch.device | str = "cpu",
 ) -> DiffusionSchedule:
+    if timesteps < 1:
+        raise ValueError(f"timesteps must be >= 1, got {timesteps}")
     bt = torch.linspace(0, timesteps, timesteps + 1) / timesteps
     ac = torch.cos((bt + 0.008) / 1.008 * math.pi / 2) ** 2
     ac = ac / ac[0]
@@ -322,12 +327,20 @@ def qsample(
 def load_checkpoint(
     path: Path | str,
     device: torch.device | str = "auto",
+    td: int = 192,
+    ch: tuple[int, int, int] = (96, 192, 384),
 ) -> tuple[UNet, list[str], dict[str, int]]:
     target_device = device if isinstance(device, torch.device) else get_device(device)
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f"Expected checkpoint dict in {path}, got {type(checkpoint).__name__}")
     chars = checkpoint.get("chars") or load_charset()
-    c2i, vocab_size = build_vocab(chars)
-    model = UNet(vocab_size=vocab_size).to(target_device)
+    if not isinstance(chars, list) or not all(isinstance(c, str) for c in chars):
+        raise ValueError(f"Invalid 'chars' entry in checkpoint {path}")
     state = checkpoint["e"] if "e" in checkpoint else checkpoint
+    if not isinstance(state, dict):
+        raise ValueError(f"Invalid model state_dict in checkpoint {path}")
+    c2i, vocab_size = build_vocab(chars)
+    model = UNet(vocab_size=vocab_size, td=td, ch=ch).to(target_device)
     model.load_state_dict(state)
     return model, chars, c2i

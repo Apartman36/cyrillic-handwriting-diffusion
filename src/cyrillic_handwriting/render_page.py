@@ -16,6 +16,7 @@ import pyphen
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from . import DEFAULT_SCRIPT_FONT_PATH
+from ._utils import atomic_write_text, find_system_font, safe_resolve_under
 
 DEFAULT_WIDTH = 768
 DEFAULT_HEIGHT = 1376
@@ -36,6 +37,8 @@ def generate_ruled_paper(
     margin_x: int = 64,
 ) -> Image.Image:
     """Synthesize a clean ruled-notebook sheet with subtle paper grain and margin rule."""
+    if width < 1 or height < 1:
+        raise ValueError(f"paper dimensions must be positive, got {width}x{height}")
     rng = np.random.default_rng(seed)
     base = np.full((height, width, 3), [245, 241, 232], dtype=np.float32)
 
@@ -79,25 +82,29 @@ def multiply_ink(
     y: int,
     color: tuple[int, int, int],
 ) -> None:
-    box = (x, y, x + mask.width, y + mask.height)
+    x0 = max(0, x)
+    y0 = max(0, y)
+    x1 = min(page.width, x + mask.width)
+    y1 = min(page.height, y + mask.height)
+    if x0 >= x1 or y0 >= y1:
+        return
+
+    mask_l = mask if mask.mode == "L" else mask.convert("L")
+    if x0 != x or y0 != y or x1 != x + mask.width or y1 != y + mask.height:
+        mask_l = mask_l.crop((x0 - x, y0 - y, x1 - x, y1 - y))
+
+    box = (x0, y0, x1, y1)
     paper = page.crop(box)
     dye = Image.composite(
-        Image.new("RGB", mask.size, color),
-        Image.new("RGB", mask.size, "white"),
-        mask,
+        Image.new("RGB", mask_l.size, color),
+        Image.new("RGB", mask_l.size, "white"),
+        mask_l,
     )
-    page.paste(ImageChops.multiply(paper, dye), box[:2])
+    page.paste(ImageChops.multiply(paper, dye), (x0, y0))
 
 
 def _load_script_font(font_path: Path | None, size: int) -> ImageFont.ImageFont:
-    candidates = [font_path, DEFAULT_SCRIPT_FONT_PATH]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            try:
-                return ImageFont.truetype(str(candidate), size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
+    return find_system_font(size=size, preferred_paths=(font_path, DEFAULT_SCRIPT_FONT_PATH))
 
 
 def render_document(
@@ -114,11 +121,16 @@ def render_document(
     curved_rules: bool = False,
 ) -> list[tuple[Path, dict[str, int]]]:
     """Composite Russian text onto one or more ruled notebook pages."""
-    if font_size < 10 or any(not 0 <= channel <= 255 for channel in ink_color):
-        raise ValueError("font_size must be at least 10 and ink channels must be in 0..255")
+    if (
+        font_size < 10
+        or len(ink_color) != 3
+        or any(not 0 <= channel <= 255 for channel in ink_color)
+    ):
+        raise ValueError("font_size must be at least 10 and ink must be 3 channels in 0..255")
 
     if paper_path is not None:
-        paper = Image.open(paper_path).convert("RGB")
+        with Image.open(paper_path) as opened_paper:
+            paper = opened_paper.convert("RGB")
         if paper.size != (DEFAULT_WIDTH, DEFAULT_HEIGHT):
             paper = paper.resize((DEFAULT_WIDTH, DEFAULT_HEIGHT), Image.Resampling.LANCZOS)
     else:
@@ -131,21 +143,38 @@ def render_document(
 
     generated: dict[str, str] = {}
     if words_dir:
-        generated = json.loads((words_dir / "index.json").read_text(encoding="utf-8"))
+        raw_index = json.loads((words_dir / "index.json").read_text(encoding="utf-8"))
+        if not isinstance(raw_index, dict):
+            raise ValueError(f"Expected JSON object in {words_dir / 'index.json'}")
+        generated = {str(k): str(v) for k, v in raw_index.items()}
     if verified_words_path:
-        checked = set(json.loads(verified_words_path.read_text(encoding="utf-8")))
+        raw_verified = json.loads(verified_words_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_verified, list):
+            raise ValueError(f"Expected JSON list in {verified_words_path}")
+        checked = {str(item) for item in raw_verified}
         generated = {word: rel for word, rel in generated.items() if word in checked}
 
     @lru_cache(maxsize=1024)
     def font_mask(token: str) -> tuple[Image.Image, int]:
-        left, top, right, bottom = font.getbbox(token, anchor="ls")
+        try:
+            left, top, right, bottom = font.getbbox(token, anchor="ls")
+            use_anchor = True
+        except ValueError:
+            left, top, right, bottom = font.getbbox(token)
+            use_anchor = False
         image = Image.new("L", (max(1, right - left), max(1, bottom - top)))
-        ImageDraw.Draw(image).text((-left, -top), token, 235, font, anchor="ls")
+        draw = ImageDraw.Draw(image)
+        if use_anchor:
+            draw.text((-left, -top), token, 235, font, anchor="ls")
+            baseline = round(-top / 3)
+        else:
+            draw.text((-left, -top), token, 235, font)
+            baseline = round((bottom - top) * 0.8 / 3)
         resized = image.resize(
             (max(1, round(image.width / 3)), max(1, round(image.height / 3))),
             Image.Resampling.LANCZOS,
         )
-        return resized, round(-top / 3)
+        return resized, baseline
 
     @lru_cache(maxsize=1024)
     def word_mask(token: str) -> tuple[Image.Image, int, str]:
@@ -154,7 +183,9 @@ def render_document(
         if not match or not words_dir or match[1] not in generated:
             return fallback, fallback_base, "font"
 
-        image = Image.open(words_dir / generated[match[1]]).convert("L")
+        mask_path = safe_resolve_under(words_dir, generated[match[1]])
+        with Image.open(mask_path) as opened_mask:
+            image = opened_mask.convert("L")
         profile = (np.asarray(image) > 102).sum(axis=0)
         allowed = image.width if natural_proportions else min(image.width, 22 * len(match[1]) + 13)
         active = np.flatnonzero(profile[:allowed] >= 2)
@@ -216,7 +247,7 @@ def render_document(
                 width += separator + mask_width
                 continue
             options = []
-            if current and token.isalpha():
+            if token.isalpha():
                 options = [
                     (a + "-", b)
                     for a, b in hyphenate.iterate(token)
@@ -273,9 +304,13 @@ def render_document(
             if idx == 1
             else out_path.with_name(f"{out_path.stem}_p{idx:02}{out_path.suffix}")
         )
-        page.save(path, quality=95, subsampling=0)
-        path.with_suffix(".txt").write_text(
-            "\n".join(" ".join(line) for line in page_lines) + "\n", encoding="utf-8"
+        if path.suffix.lower() in {".jpg", ".jpeg"}:
+            page.save(path, quality=95, subsampling=0)
+        else:
+            page.save(path)
+        atomic_write_text(
+            path.with_suffix(".txt"),
+            "\n".join(" ".join(line) for line in page_lines) + "\n",
         )
         print(
             f"{path.name}: {len(page_lines)} ruled lines, "
@@ -329,6 +364,8 @@ def main() -> None:
         help="Apply lens-curve baseline offsets for photographed notebook pages",
     )
     args = parser.parse_args()
+    if not args.text.is_file():
+        parser.error(f"input text file not found: {args.text}")
 
     render_document(
         text=args.text.read_text(encoding="utf-8-sig"),

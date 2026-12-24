@@ -15,29 +15,25 @@ import numpy as np
 from PIL import Image, ImageFont
 
 from . import DEFAULT_SCRIPT_FONT_PATH
+from ._utils import atomic_write_text, find_system_font, safe_resolve_under
 
 WORD_RE = re.compile(r"[А-Яа-яЁё]+[,.!?]?")
 
 
 def load_measure_font(font_path: Path | None = None, size: int = 32) -> ImageFont.ImageFont:
-    candidates = [font_path, DEFAULT_SCRIPT_FONT_PATH]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            try:
-                return ImageFont.truetype(str(candidate), size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
+    return find_system_font(size=size, preferred_paths=(font_path, DEFAULT_SCRIPT_FONT_PATH))
 
 
 def load_reject_set(reject_file: Path | None) -> set[str]:
     if not reject_file:
         return set()
-    raw = reject_file.read_text(encoding="utf-8").strip()
+    raw = reject_file.read_text(encoding="utf-8-sig").strip()
     if not raw:
         return set()
     if reject_file.suffix.lower() == ".json":
         data = json.loads(raw)
+        if not isinstance(data, list):
+            raise ValueError(f"JSON reject file must contain a list: {reject_file}")
         return {str(item) for item in data}
     return {
         line.strip()
@@ -48,7 +44,10 @@ def load_reject_set(reject_file: Path | None) -> set[str]:
 
 def clean_ink(path: Path) -> np.ndarray:
     """Decode grayscale ink strip and remove speckles, horizontal rules, and giant blobs."""
-    gray = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    buf = np.fromfile(str(path), dtype=np.uint8)
+    if buf.size == 0:
+        raise ValueError(f"Empty image file: {path}")
+    gray = cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
     if gray is None:
         raise ValueError(f"Undecodable image: {path}")
     alpha = np.clip((205.0 - gray.astype(np.float32)) / 167.0, 0.0, 1.0)
@@ -120,7 +119,8 @@ def export_words(
     font: ImageFont.ImageFont | None = None,
 ) -> Iterator[dict[str, str]]:
     rejected_set = rejected or set()
-    alpha = clean_ink(dataset_dir / row["ink_rel"])
+    ink_path = safe_resolve_under(dataset_dir, row["ink_rel"])
+    alpha = clean_ink(ink_path)
     tokens = row["text"].split()
     spans = word_spans(alpha, tokens, font=font)
     img_dir = pairs_dir / "img"
@@ -143,7 +143,8 @@ def export_words(
         filename = f"{row['page']}_{row['line_idx']}_{idx}.png"
         if filename in rejected_set:
             continue
-        Image.fromarray(np.uint8(255 * (1.0 - piece[y0:y1, x0:x1]))).save(img_dir / filename)
+        out_img = safe_resolve_under(img_dir, filename)
+        Image.fromarray(np.uint8(255 * (1.0 - piece[y0:y1, x0:x1]))).save(out_img)
         yield {"img": filename, "text": token, "page": row["page"]}
 
 
@@ -154,10 +155,16 @@ def flag_crop(
 ) -> str:
     if perspective_pages and row["page"] in perspective_pages:
         return "perspective"
-    alpha = clean_ink(dataset_dir / row["ink_rel"])
+    ink_path = safe_resolve_under(dataset_dir, row["ink_rel"])
+    alpha = clean_ink(ink_path)
     if (alpha > 0.32).sum() < 65:
         return "little_ink"
     return ""
+
+
+def _page_from_cache_filename(path: Path) -> str:
+    parts = path.stem.rsplit("_", 2)
+    return parts[0] if len(parts) == 3 else path.stem.split("_")[0]
 
 
 def main() -> None:
@@ -210,6 +217,8 @@ def main() -> None:
     original = dataset_dir / "manifest_source.csv"
     manifest_csv = dataset_dir / "manifest.csv"
     if not original.exists():
+        if not manifest_csv.is_file():
+            parser.error(f"manifest not found: {manifest_csv}")
         original.write_bytes(manifest_csv.read_bytes())
 
     with original.open(encoding="utf-8-sig", newline="") as stream:
@@ -218,20 +227,22 @@ def main() -> None:
     reviewed: dict[tuple[str, str], str] = {}
     reviewed_path = dataset_dir / "reviewed_lines.tsv"
     if reviewed_path.is_file():
-        with reviewed_path.open(encoding="utf-8", newline="") as stream:
-            reviewed = {
-                (r["page"], r["line_idx"]): r["text"]
-                for r in csv.DictReader(stream, delimiter="\t")
-            }
+        with reviewed_path.open(encoding="utf-8-sig", newline="") as stream:
+            for record in csv.DictReader(stream, delimiter="\t"):
+                page = (record.get("page") or "").strip()
+                line_idx = (record.get("line_idx") or "").strip()
+                text = (record.get("text") or "").strip()
+                if page and line_idx:
+                    reviewed[(page, line_idx)] = text
 
     recognized: dict[tuple[str, str], str] = {}
     ocr_cache = dataset_dir / "ocr_cache"
     if ocr_cache.is_dir():
         for path in sorted(ocr_cache.glob("*.json")):
-            page = path.name.split("_")[0]
-            recognized.update(
-                {(page, k): v for k, v in json.loads(path.read_text(encoding="utf-8")).items()}
-            )
+            page = _page_from_cache_filename(path)
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict):
+                recognized.update({(page, str(k)): str(v) for k, v in cached.items()})
 
     (pairs_dir / "img").mkdir(parents=True, exist_ok=True)
     splits: dict[str, list[dict[str, str]]] = {"train": [], "validation": []}
@@ -256,15 +267,20 @@ def main() -> None:
     pending = dataset_dir / "manifest.pending"
     if rows:
         fieldnames = list(rows[0].keys())
-        with pending.open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(rows)
-        pending.replace(manifest_csv)
+        try:
+            with pending.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+            pending.replace(manifest_csv)
+        except BaseException:
+            pending.unlink(missing_ok=True)
+            raise
 
     for split, examples in splits.items():
-        (pairs_dir / f"{split}.json").write_text(
-            json.dumps(examples, ensure_ascii=False, indent=2), encoding="utf-8"
+        atomic_write_text(
+            pairs_dir / f"{split}.json",
+            json.dumps(examples, ensure_ascii=False, indent=2),
         )
         print(f"{split}: {len(examples)}")
 
